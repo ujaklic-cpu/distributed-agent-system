@@ -35,6 +35,9 @@ from orchestrator.registry import (
     mark_stale_nodes,
     node_to_dict,
     register_node,
+    release_canceled_job,
+    release_node_reservation,
+    release_workspace_lock,
     set_node_draining,
     update_heartbeat,
 )
@@ -1045,23 +1048,44 @@ def cancel_task_v1(task_id: str) -> TaskCancelResult:
             .all()
         )
         cancel_targets: list[tuple[str, str]] = []
+        queued_job_ids: list[str] = []
         for job in jobs:
             if job.status == "running" and job.assigned_node_id:
                 node = session.get(NodeRecord, job.assigned_node_id)
                 if node and node.base_url:
                     cancel_targets.append((job.id, node.base_url))
+            else:
+                queued_job_ids.append(job.id)
             job.status = "lost" if job.status == "running" else "failed"
             job.error_code = "TASK_CANCELED"
             job.finished_at = now
             job.duration_ms = job.duration_ms or 0
         session.commit()
+    for job_id in queued_job_ids:
+        # No container runs for these jobs; zeroing reserved_* returns capacity exactly once.
+        release_node_reservation(job_id)
+        release_workspace_lock(job_id)
     node_token = (parse_token_list(settings.node_tokens) or [settings.cluster_token])[0]
     for job_id, base_url in cancel_targets:
         try:
             with httpx.Client(timeout=5) as client:
-                client.post(
+                response = client.post(
                     f"{base_url.rstrip('/')}/jobs/{job_id}/cancel",
                     headers={"Authorization": f"Bearer {node_token}"} if node_token else {},
+                )
+            if response.is_success:
+                # The node confirmed the cancel; its late result will be rejected, so
+                # return the running slot, capacity and workspace lock now.
+                release_canceled_job(job_id)
+            else:
+                log_event(
+                    logger,
+                    "job_cancel_notify_failed",
+                    level="warning",
+                    category="scheduler",
+                    task_id=task_id,
+                    job_id=job_id,
+                    status_code=response.status_code,
                 )
         except Exception as exc:
             log_event(

@@ -373,6 +373,28 @@ def release_node_reservation(job_id: str) -> None:
         session.commit()
 
 
+def release_canceled_job(job_id: str) -> bool:
+    """Return the running slot, capacity and locks of a job stopped by task cancellation.
+
+    Called once the node has confirmed the cancel or the job's late result arrived, so
+    capacity is never handed out while the old container may still be running. ``lost_at``
+    marks the release, which makes repeated calls a no-op.
+    """
+    with SessionLocal() as session:
+        job = session.get(JobRecord, job_id)
+        if not job or job.status != "lost" or job.error_code != "TASK_CANCELED" or job.lost_at is not None:
+            return False
+        job.lost_at = _utcnow()
+        if job.assigned_node_id:
+            node = session.get(NodeRecord, job.assigned_node_id)
+            if node:
+                node.running_jobs = max(0, node.running_jobs - 1)
+        session.commit()
+    release_node_reservation(job_id)
+    release_workspace_lock(job_id)
+    return True
+
+
 def finish_job(job_id: str, status: str = "done") -> None:
     """Move a running job to a canonical terminal status and release resources."""
     with SessionLocal() as session:

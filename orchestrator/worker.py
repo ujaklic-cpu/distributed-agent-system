@@ -11,6 +11,7 @@ from orchestrator.state_machine import TaskRunner
 from orchestrator.task_queue import RedisTaskQueue
 from shared.logging import configure_logging, log_event
 from shared.schemas import TaskStatus
+from shared.statuses import TERMINAL_TASK_STATUSES
 
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ def requeue_lost_jobs() -> None:
     with SessionLocal() as session:
         for task_id in task_ids:
             task = session.get(TaskRecord, task_id)
-            if task and task.status not in {TaskStatus.done.value, TaskStatus.failed.value}:
+            if task and task.status not in TERMINAL_TASK_STATUSES:
                 task.status = TaskStatus.requeued.value
                 task.current_phase = "requeued:node_lost"
                 queue.enqueue(task_id, priority=task.priority)

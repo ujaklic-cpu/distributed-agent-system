@@ -23,6 +23,7 @@ from orchestrator.registry import (
     attach_execution_context,
     create_reserved_job,
     finish_job_from_result,
+    release_canceled_job,
     release_workspace_lock,
 )
 from orchestrator.routing import clamp_score, requires_smart_review, route_subtask
@@ -53,6 +54,7 @@ from shared.schemas import (
     ToolRequest,
     new_id,
 )
+from shared.statuses import TERMINAL_TASK_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -146,11 +148,39 @@ def _tool_error_code(status: str) -> str | None:
     }.get(status)
 
 
+class TaskCanceled(RuntimeError):
+    """The task was canceled (or otherwise finalized) while the runner was working on it."""
+
+
+def _active_task(session, task_id: str) -> TaskRecord:
+    """Load a task the runner may still modify; terminal statuses are sticky."""
+    task = session.get(TaskRecord, task_id)
+    if task is None:
+        raise RuntimeError(f"task not found: {task_id}")
+    if task.status in TERMINAL_TASK_STATUSES:
+        raise TaskCanceled(f"task is already {task.status}")
+    return task
+
+
+def _ensure_task_active(task_id: str) -> None:
+    """Stop the run before reserving more capacity for a canceled task."""
+    with SessionLocal() as session:
+        _active_task(session, task_id)
+
+
+def _as_score(value: Any, default: int) -> int:
+    """Parse a model-provided score, keeping ``default`` when it is malformed."""
+    try:
+        return int(float(str(value).strip().rstrip("%")))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _finish_task_as_failed(task_id: str, error: str, error_code: str) -> None:
     """Persist a terminal task failure with duration and audit metadata."""
     with SessionLocal() as session:
         task = session.get(TaskRecord, task_id)
-        if task is None:
+        if task is None or task.status in TERMINAL_TASK_STATUSES:
             return
         task.status = TaskStatus.failed.value
         task.current_phase = "failed"
@@ -200,12 +230,20 @@ def _finish_job_or_raise(
         "generation": payload.get("generation"),
         "node_id": payload.get("node_id"),
     }
+    task_status = None
     if task_id:
         with SessionLocal() as session:
+            task = session.get(TaskRecord, task_id)
+            task_status = task.status if task else None
             _audit(session, "job_result_rejected", task_id, event_payload)
             session.commit()
     else:
         log_event(logger, "job_result_rejected", task_id=task_id, **event_payload)
+    if task_status in TERMINAL_TASK_STATUSES:
+        # The node finished (or abandoned) the job, so a cancel-stopped job's capacity
+        # can now be returned safely; a no-op if the cancel path already released it.
+        release_canceled_job(job_id)
+        raise TaskCanceled(f"task is already {task_status}; job result rejected: {reason}")
     raise RuntimeError(f"job result rejected: {reason}")
 
 
@@ -293,7 +331,7 @@ class TaskRunner:
             task = session.get(TaskRecord, task_id)
             if task is None:
                 return
-            if task.status in {TaskStatus.done.value, TaskStatus.failed.value, TaskStatus.canceled.value}:
+            if task.status in TERMINAL_TASK_STATUSES:
                 return
             task.status = TaskStatus.planning.value
             task.current_phase = "planning"
@@ -301,6 +339,8 @@ class TaskRunner:
 
         try:
             self._run_task_attempts(task_id)
+        except TaskCanceled as exc:
+            log_event(logger, "task_run_stopped", category="scheduler", task_id=task_id, reason=str(exc))
         except Exception as exc:
             _finish_task_as_failed(task_id, str(exc), "TASK_UNHANDLED_EXCEPTION")
 
@@ -308,8 +348,7 @@ class TaskRunner:
         seen_plan_hashes: set[str] = set()
         for _ in range(settings.max_task_attempts):
             with SessionLocal() as session:
-                task = session.get(TaskRecord, task_id)
-                assert task is not None
+                task = _active_task(session, task_id)
                 task.attempts += 1
                 task.status = TaskStatus.planning.value
                 task.current_phase = "planning"
@@ -344,8 +383,7 @@ class TaskRunner:
             seen_plan_hashes.add(plan_digest)
 
             with SessionLocal() as session:
-                task = session.get(TaskRecord, task_id)
-                assert task is not None
+                task = _active_task(session, task_id)
                 task.status = TaskStatus.delegating.value
                 task.current_phase = "delegating"
                 _audit(
@@ -400,8 +438,7 @@ class TaskRunner:
                 )
                 if final_check.get("passed") is True:
                     with SessionLocal() as session:
-                        task = session.get(TaskRecord, task_id)
-                        assert task is not None
+                        task = _active_task(session, task_id)
                         task.status = TaskStatus.done.value
                         task.current_phase = "done:verified"
                         task.result = final_result
@@ -421,8 +458,7 @@ class TaskRunner:
 
                 is_unverified = final_check.get("status") == "unverified" or final_check.get("passed") is None
                 with SessionLocal() as session:
-                    task = session.get(TaskRecord, task_id)
-                    assert task is not None
+                    task = _active_task(session, task_id)
                     task.result = final_result
                     task.artifacts_json = json.dumps(artifacts)
                     task.completed_at = task.completed_at or _utcnow()
@@ -461,8 +497,7 @@ class TaskRunner:
                 continue
 
             with SessionLocal() as session:
-                task = session.get(TaskRecord, task_id)
-                assert task is not None
+                task = _active_task(session, task_id)
                 task.status = TaskStatus.refining.value
                 task.current_phase = "refining"
                 task.error = json.dumps(evaluation)
@@ -569,8 +604,7 @@ class TaskRunner:
         previous_result: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with SessionLocal() as session:
-            task = session.get(TaskRecord, task_id)
-            assert task is not None
+            task = _active_task(session, task_id)
             task.status = TaskStatus.running_agent.value
             task.current_phase = f"running_agent:{subtask.id}:{executor.value}"
             subtask_record = session.get(SubtaskRecord, f"{task_id}_{subtask.id}")
@@ -608,7 +642,9 @@ class TaskRunner:
 
         reqs = role_requirements(executor, mode)
 
+        aborted = False
         for _step in range(settings.max_agent_steps):
+            _ensure_task_active(task_id)
             agent_job = AgentJobRequest(
                 task_id=task_id,
                 subtask_id=subtask.id,
@@ -636,6 +672,7 @@ class TaskRunner:
             _finish_job_or_raise(job_id, agent_result, _job_terminal_status(agent_result.status), task_id, "agent")
             if agent_result.status != "ok" or not agent_result.response:
                 final_content = agent_result.error or "agent error"
+                aborted = True
                 break
 
             response = AgentChatResponse.model_validate(agent_result.response)
@@ -647,6 +684,7 @@ class TaskRunner:
 
             if len(response.tool_requests) > settings.max_tool_calls_per_agent_step:
                 final_content = "Agent requested too many tools in one step."
+                aborted = True
                 break
 
             blocked = False
@@ -662,8 +700,14 @@ class TaskRunner:
                     break
             if blocked:
                 break
+        else:
+            # Step budget exhausted while the agent still wanted tools.
+            aborted = True
+            final_content = final_content or "Agent step limit reached."
 
-        if tool_history:
+        if aborted:
+            success = False
+        elif tool_history:
             success = all(item.get("status") == "ok" and item.get("exit_code") == 0 for item in tool_history)
         else:
             parsed_success = _parse_json_object(final_content)
@@ -731,6 +775,7 @@ class TaskRunner:
             ],
         )
         reqs = role_requirements(AgentRole.smart_agent, mode)
+        _ensure_task_active(task_id)
         job_id, node = create_reserved_job(task_id, reqs, f"{task_id}_{subtask.id}", job_type="smart_review")
         if node is None:
             raise RuntimeError("no node available for smart_review")
@@ -791,10 +836,9 @@ class TaskRunner:
         repeated_tool_hashes.add(digest)
 
         with SessionLocal() as session:
-            task = session.get(TaskRecord, task_id)
-            if task:
-                task.status = TaskStatus.running_tool.value
-                task.current_phase = f"running_tool:{subtask_id}"
+            task = _active_task(session, task_id)
+            task.status = TaskStatus.running_tool.value
+            task.current_phase = f"running_tool:{subtask_id}"
             _audit(
                 session,
                 "tool_requested",
@@ -894,8 +938,7 @@ class TaskRunner:
         self, task_id: str, goal: str, workspace_id: str, mode: TaskMode, results: list[dict[str, Any]]
     ) -> dict[str, Any]:
         with SessionLocal() as session:
-            task = session.get(TaskRecord, task_id)
-            assert task is not None
+            task = _active_task(session, task_id)
             task.status = TaskStatus.evaluating.value
             task.current_phase = "evaluating"
             session.commit()
@@ -941,23 +984,22 @@ class TaskRunner:
     ) -> dict[str, Any]:
         optimized = {
             "changed": False,
-            "score_after": evaluation.get("score", 100),
+            "score_after": _as_score(evaluation.get("score", 100), 100),
             "summary": "Optimization skipped or no changes required.",
             "result": base_result,
         }
         rounds = max(0, settings.max_optimization_rounds)
         for round_index in range(1, rounds + 1):
             with SessionLocal() as session:
-                task = session.get(TaskRecord, task_id)
-                if task:
-                    task.status = TaskStatus.optimizing.value
-                    task.current_phase = f"optimizing:{round_index}"
+                task = _active_task(session, task_id)
+                task.status = TaskStatus.optimizing.value
+                task.current_phase = f"optimizing:{round_index}"
                 record = OptimizationRoundRecord(
                     id=new_id("opt"),
                     task_id=task_id,
                     round_index=round_index,
                     status="running",
-                    score_before=int(optimized.get("score_after") or evaluation.get("score", 0) or 0),
+                    score_before=_as_score(optimized.get("score_after"), 0),
                     summary="",
                 )
                 session.add(record)
@@ -1002,9 +1044,7 @@ class TaskRunner:
                 optimized.update(
                     {
                         "changed": bool(parsed.get("changed", optimized.get("changed", False))),
-                        "score_after": int(
-                            parsed.get("score_after") or optimized.get("score_after") or evaluation.get("score", 100)
-                        ),
+                        "score_after": _as_score(parsed.get("score_after"), optimized["score_after"]),
                         "summary": str(parsed.get("summary") or optimized.get("summary") or ""),
                         "result": str(parsed.get("result") or optimized.get("result") or base_result),
                     }
@@ -1017,7 +1057,7 @@ class TaskRunner:
                 record = session.get(OptimizationRoundRecord, opt_id)
                 if record:
                     record.status = status
-                    record.score_after = int(optimized.get("score_after") or 0)
+                    record.score_after = _as_score(optimized.get("score_after"), 0)
                     record.summary = str(optimized.get("summary") or "")[:4000]
                 _audit(
                     session,
@@ -1062,8 +1102,7 @@ class TaskRunner:
         results: list[dict[str, Any]],
     ) -> dict[str, Any]:
         with SessionLocal() as session:
-            task = session.get(TaskRecord, task_id)
-            assert task is not None
+            task = _active_task(session, task_id)
             task.status = TaskStatus.final_check.value
             task.current_phase = "final_check"
             criteria = _task_success_criteria(task)
@@ -1130,16 +1169,19 @@ class TaskRunner:
         if agent_result.status == "ok" and agent_result.response:
             parsed = _parse_json_object(agent_result.response.content)
             if parsed and ("passed" in parsed or parsed.get("status") in {"passed", "failed", "unverified"}):
-                passed = parsed.get("passed")
-                status = str(
-                    parsed.get("status")
-                    or ("passed" if passed is True else "failed" if passed is False else "unverified")
-                )
-                if passed is not True and status == "passed":
-                    passed = True
-                if status not in {"passed", "failed", "unverified"}:
-                    status = "unverified"
-                    passed = None
+                raw_passed = parsed.get("passed")
+                raw_status = parsed.get("status")
+                passed = raw_passed if isinstance(raw_passed, bool) else None
+                status = str(raw_status) if raw_status else None
+                if status is None:
+                    status = "passed" if passed is True else "failed" if passed is False else "unverified"
+                elif status not in {"passed", "failed", "unverified"}:
+                    status, passed = "unverified", None
+                elif raw_passed is None:
+                    passed = True if status == "passed" else False if status == "failed" else None
+                elif (passed is True) != (status == "passed") or (passed is None and status != "unverified"):
+                    # Contradictory or malformed verifier output is not evidence of success.
+                    status, passed = "unverified", None
                 normalized = {
                     "verifier_used": str(parsed.get("verifier_used") or AgentRole.smart_agent.value),
                     "status": status,

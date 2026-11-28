@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from shared.schemas import AgentRole, TaskMode
@@ -28,7 +29,10 @@ class RouteDecision:
 
 def clamp_score(value: int | float | str | None, default: int = 5) -> int:
     try:
-        score = int(value)  # type: ignore[arg-type]
+        parsed = float(value.strip()) if isinstance(value, str) else float(value)  # type: ignore[arg-type]
+        if not math.isfinite(parsed):
+            raise ValueError("score must be finite")
+        score = int(parsed)
     except Exception:
         score = default
     return max(1, min(10, score))
