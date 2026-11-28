@@ -19,7 +19,15 @@ def _sha256(path: Path) -> str:
 
 
 def workspace_path(workspace_id: str) -> Path:
-    return Path(settings.orchestrator_workspace_root) / workspace_id
+    root = Path(settings.orchestrator_workspace_root).resolve()
+    path = (root / workspace_id).resolve()
+    if root != path and root not in path.parents:
+        raise ValueError("workspace_id resolves outside workspace root")
+    return path
+
+
+def _inside(path: Path, root: Path) -> bool:
+    return path.resolve().is_relative_to(root)
 
 
 def collect_workspace_artifacts(task_id: str, workspace_id: str) -> list[dict[str, object]]:
@@ -33,7 +41,7 @@ def collect_workspace_artifacts(task_id: str, workspace_id: str) -> list[dict[st
     total_bytes = 0
     total_files = 0
     for candidate in workspace.rglob("*"):
-        if candidate.is_symlink():
+        if candidate.is_symlink() or not _inside(candidate, workspace):
             continue
         if candidate.is_file():
             total_files += 1
@@ -48,10 +56,10 @@ def collect_workspace_artifacts(task_id: str, workspace_id: str) -> list[dict[st
 
     for dirname in DEFAULT_ARTIFACT_DIRS:
         source_dir = workspace / dirname
-        if not source_dir.exists():
+        if source_dir.is_symlink() or not source_dir.is_dir():
             continue
         for path in source_dir.rglob("*"):
-            if path.is_symlink() or not path.is_file() or path in seen:
+            if path.is_symlink() or not path.is_file() or path in seen or not _inside(path, workspace):
                 continue
             seen.add(path)
             if path.stat().st_size > settings.max_artifact_bytes:

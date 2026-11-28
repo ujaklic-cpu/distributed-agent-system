@@ -73,14 +73,36 @@ def _safe_workspace_target(workspace_id: str, rel: str) -> Path:
 def _run_command(
     command: str, workspace_id: str | None, timeout_seconds: int, vtype: str = "command_exit_zero"
 ) -> VerificationResult:
-    cwd = _workspace_path(workspace_id) if workspace_id else None
-    completed = subprocess.run(
-        ["bash", "-lc", command],
-        cwd=str(cwd) if cwd else None,
-        text=True,
-        capture_output=True,
-        timeout=timeout_seconds,
-    )
+    try:
+        cwd = _workspace_path(workspace_id) if workspace_id else None
+        completed = subprocess.run(
+            ["bash", "-lc", command],
+            cwd=str(cwd) if cwd else None,
+            text=True,
+            capture_output=True,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        reason = f"command timed out after {timeout_seconds}s"
+        partial = exc.stdout if isinstance(exc.stdout, str) else ""
+        return VerificationResult(
+            False,
+            vtype,
+            reason,
+            exit_code=None,
+            explanation=reason,
+            evidence={"command": command, "timeout_seconds": timeout_seconds, "output_excerpt": partial[-4000:]},
+        )
+    except (OSError, ValueError) as exc:
+        reason = f"command could not be started: {exc}"
+        return VerificationResult(
+            False,
+            vtype,
+            reason,
+            exit_code=None,
+            explanation=reason,
+            evidence={"command": command, "error": str(exc)},
+        )
     output = (
         (completed.stdout or "") + ("\n" if completed.stdout and completed.stderr else "") + (completed.stderr or "")
     )[-4000:]
