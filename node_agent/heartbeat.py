@@ -17,6 +17,11 @@ _started = False
 _stop_event = threading.Event()
 
 
+def node_auth_token() -> str:
+    """Token this node presents to the orchestrator: first NODE_TOKENS entry, else CLUSTER_TOKEN."""
+    return (parse_token_list(settings.node_tokens) or [settings.cluster_token])[0]
+
+
 def register_payload() -> NodeRegister:
     snapshot = resource_snapshot()
     return NodeRegister(
@@ -63,7 +68,7 @@ def register_once() -> None:
         response = client.post(
             f"{url}/nodes/register",
             json=register_payload().model_dump(mode="json"),
-            headers=cluster_auth_headers((parse_token_list(settings.node_tokens) or [settings.cluster_token])[0]),
+            headers=cluster_auth_headers(node_auth_token()),
         )
         response.raise_for_status()
     log_event(logger, "node_registered_with_orchestrator", node_id=settings.node_id, orchestrator_url=url)
@@ -77,31 +82,33 @@ def send_heartbeat(running_jobs: int = 0, status: str = "healthy") -> None:
         response = client.post(
             f"{url}/nodes/{settings.node_id}/heartbeat",
             json=heartbeat_payload(running_jobs=running_jobs, status=status).model_dump(mode="json"),
-            headers=cluster_auth_headers((parse_token_list(settings.node_tokens) or [settings.cluster_token])[0]),
+            headers=cluster_auth_headers(node_auth_token()),
         )
         response.raise_for_status()
 
 
 def start_heartbeat_loop(get_running_jobs, get_status=lambda: "healthy") -> None:
-    global _started
+    global _started, _stop_event
     if _started or not settings.orchestrator_url:
         return
     _started = True
+    # Fresh event per loop: restart works after stop, and an old thread keeps its own (already set) event.
+    _stop_event = stop = threading.Event()
 
     def loop() -> None:
-        while not _stop_event.is_set():
+        while not stop.is_set():
             try:
                 register_once()
                 break
             except Exception as exc:
                 log_event(logger, "node_register_failed", error=str(exc))
-                _stop_event.wait(settings.heartbeat_interval_seconds)
-        while not _stop_event.is_set():
+                stop.wait(settings.heartbeat_interval_seconds)
+        while not stop.is_set():
             try:
                 send_heartbeat(running_jobs=int(get_running_jobs()), status=str(get_status()))
             except Exception as exc:
                 log_event(logger, "node_heartbeat_failed", error=str(exc))
-            _stop_event.wait(settings.heartbeat_interval_seconds)
+            stop.wait(settings.heartbeat_interval_seconds)
 
     threading.Thread(target=loop, daemon=True).start()
 

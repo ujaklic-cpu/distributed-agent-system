@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from node_agent.config import settings
+from node_agent.heartbeat import node_auth_token
 from node_agent.resource_probe import resource_snapshot
 from shared.auth import cluster_auth_headers
 from shared.logging import log_event
@@ -107,10 +108,18 @@ def notify_orchestrator_drain(enabled: bool) -> None:
         return
     suffix = "drain" if enabled else "resume"
     try:
-        httpx.post(
+        response = httpx.post(
             f"{settings.orchestrator_url.rstrip('/')}/nodes/{settings.node_id}/{suffix}",
-            headers=cluster_auth_headers(settings.cluster_token),
+            headers=cluster_auth_headers(node_auth_token()),
             timeout=settings.readiness_check_timeout_seconds,
         )
+        if response.status_code >= 400:
+            log_event(
+                logger,
+                "node_drain_notification_failed",
+                level="warning",
+                enabled=enabled,
+                status_code=response.status_code,
+            )
     except Exception as exc:
         log_event(logger, "node_drain_notification_failed", level="warning", enabled=enabled, error=str(exc))

@@ -236,12 +236,16 @@ class DockerToolRunner:
         err = None
         if parsed.error is not None:
             err = f"{parsed.error.code}: {parsed.error.message}"
+        if parsed.error is not None and parsed.error.code == "TOOL_TIMEOUT":
+            status = "timeout"
+        else:
+            status = "ok" if parsed.exit_code == 0 else "error"
         return ToolJobResult(
             job_id=job.job_id,
             attempt_id=job.attempt_id,
             generation=job.generation,
             node_id=settings.node_id,
-            status="ok" if parsed.exit_code == 0 else "error",
+            status=status,
             exit_code=parsed.exit_code,
             stdout=parsed.stdout[-limit:],
             stderr=parsed.stderr[-limit:],
