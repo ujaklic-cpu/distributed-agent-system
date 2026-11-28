@@ -44,8 +44,7 @@ EXAMPLE — writing and running a Python script:
     {
       "tool": "shell",
       "args": {
-        "command": "python3 << 'PYEOF'\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nresult = sum(fib(i) for i in range(20))\nprint(f'The sum of the first 20 Fibonacci numbers is: {result}')\nPYEOF",
-        "workspace_id": "default"
+        "command": "python3 << 'PYEOF'\ndef fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nresult = sum(fib(i) for i in range(20))\nprint(f'The sum of the first 20 Fibonacci numbers is: {result}')\nPYEOF"
       },
       "reason": "Compute fibonacci sum inline"
     }

@@ -44,12 +44,20 @@ def _build_from_action(parsed: dict[str, Any]) -> list[ToolRequest]:
     action = str(parsed.get("action") or parsed.get("operation") or "").lower()
     tool = str(parsed.get("tool") or "").lower()
     command = str(parsed.get("command") or parsed.get("cmd") or "")
-    workspace_id = str(parsed.get("workspace_id") or "default")
+    # Never invent a workspace: when omitted, the orchestrator uses the assigned workspace.
+    workspace_id = str(parsed.get("workspace_id") or "")
+
+    def tool_args(command_text: str) -> dict[str, Any]:
+        args: dict[str, Any] = {"command": command_text}
+        if workspace_id:
+            args["workspace_id"] = workspace_id
+        return args
+
     file_name = str(parsed.get("file_name") or parsed.get("filename") or parsed.get("file") or "")
     file_content = str(parsed.get("content") or parsed.get("text") or "")
 
     if tool in ("shell", "filesystem", "test", "build", "analysis", "internet"):
-        args = {"command": command, "workspace_id": workspace_id}
+        args = tool_args(command)
         if command:
             try:
                 return [ToolRequest(tool=tool, args=args, reason=parsed.get("reason", f"Execute {tool}"))]
@@ -70,7 +78,7 @@ def _build_from_action(parsed: dict[str, Any]) -> list[ToolRequest]:
                 return [
                     ToolRequest(
                         tool="filesystem",
-                        args={"command": _write_command(safe_name, file_content), "workspace_id": workspace_id},
+                        args=tool_args(_write_command(safe_name, file_content)),
                         reason=f"Write {safe_name}",
                     )
                 ]
@@ -82,7 +90,7 @@ def _build_from_action(parsed: dict[str, Any]) -> list[ToolRequest]:
             return [
                 ToolRequest(
                     tool="shell",
-                    args={"command": command, "workspace_id": workspace_id},
+                    args=tool_args(command),
                     reason=parsed.get("reason", "Execute command"),
                 )
             ]
@@ -94,7 +102,7 @@ def _build_from_action(parsed: dict[str, Any]) -> list[ToolRequest]:
             return [
                 ToolRequest(
                     tool="shell",
-                    args={"command": command, "workspace_id": workspace_id},
+                    args=tool_args(command),
                     reason=parsed.get("reason", "Execute command"),
                 )
             ]
@@ -107,7 +115,7 @@ def _build_from_action(parsed: dict[str, Any]) -> list[ToolRequest]:
             return [
                 ToolRequest(
                     tool="filesystem",
-                    args={"command": _write_command(safe_name, file_content), "workspace_id": workspace_id},
+                    args=tool_args(_write_command(safe_name, file_content)),
                     reason=f"Create {safe_name}",
                 )
             ]

@@ -71,12 +71,15 @@ class ToolPolicy:
                 timeout_seconds=defaults.timeout_seconds,
                 output_limit_mb=defaults.output_limit_mb,
             )
-        return ToolLimits(
-            cpus=requested.cpus or defaults.cpus,
-            memory=requested.memory or defaults.memory,
-            timeout_seconds=requested.timeout_seconds or defaults.timeout_seconds,
-            output_limit_mb=requested.output_limit_mb or defaults.output_limit_mb,
-        )
+        # Only overlay the fields the caller actually set; omitted fields fall back to the
+        # per-tool defaults rather than the generic ToolLimits() defaults.
+        base = {
+            "cpus": defaults.cpus,
+            "memory": defaults.memory,
+            "timeout_seconds": defaults.timeout_seconds,
+            "output_limit_mb": defaults.output_limit_mb,
+        }
+        return ToolLimits(**{**base, **requested.model_dump(include=requested.model_fields_set)})
 
     def validate(self, job: ToolJobRequest) -> None:
         if job.tool not in self.allowed_tools:
@@ -94,9 +97,7 @@ class ToolPolicy:
             raise PolicyViolation(f"network access is not allowed for {job.tool.value}")
         if metadata.allowed_network_mode == "required" and not job.network:
             raise PolicyViolation(f"network access is required for {job.tool.value}; set network=true")
-        generic_default = ToolLimits()
-        metadata_limits = None if job.limits.model_dump() == generic_default.model_dump() else metadata.limits
-        self._validate_limits(job.limits, metadata_limits)
+        self._validate_limits(job.limits, metadata.limits)
 
     def _validate_limits(self, limits: ToolLimits, defaults: ToolLimits | None = None) -> None:
         if limits.cpus <= 0 or limits.cpus > self.max_cpus:

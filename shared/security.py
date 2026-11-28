@@ -24,6 +24,10 @@ _SECRET_KEY_MARKERS = (
     "database_url",
     "queue_url",
 )
+_TOKEN_COUNTER_KEY = re.compile(
+    r"^(?:[a-z0-9]+_)*(?:prompt|completion|total|max|input|output|cached|reasoning|eval|num|context)_tokens$"
+    r"|^(?:[a-z0-9]+_)*tokens?_(?:count|used|usage|limit)$"
+)
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)(bearer\s+)[a-z0-9._~+/=-]{12,}"),
     re.compile(
@@ -31,7 +35,18 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"(?i)\b[A-Z0-9._%+-]+://[^\s:@/]+:[^\s@/]+@[^\s]+"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
-    re.compile(r"\b(?:sk|pk|rk|AKIA|ASIA|ghp|github_pat|xox[baprs])-?[A-Za-z0-9_\-]{16,}\b"),
+    # Explicit vendor key shapes with mandatory delimiters, so ordinary identifiers such as
+    # "skeleton_project_layout" or "pkg_resources_compat_shim" are left untouched.
+    re.compile(
+        r"\b(?:"
+        r"(?:sk|pk|rk)-[A-Za-z0-9][A-Za-z0-9_\-]{15,}"
+        r"|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"
+        r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+        r"|gh[pousr]_[A-Za-z0-9]{36,}"
+        r"|github_pat_[A-Za-z0-9_]{22,}"
+        r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
+        r")\b"
+    ),
 )
 
 
@@ -57,6 +72,9 @@ def redact_text(value: str) -> str:
 
 def is_secret_key(key: object) -> bool:
     normalized = str(key).lower().replace("-", "_")
+    if _TOKEN_COUNTER_KEY.match(normalized):
+        # Usage counters such as prompt_tokens/max_tokens are numbers, not credentials.
+        return False
     return any(marker in normalized for marker in _SECRET_KEY_MARKERS)
 
 
@@ -100,6 +118,31 @@ class RequestSizeLimitMiddleware:
             except ValueError:
                 await _send_json_error(send, 400, "BAD_CONTENT_LENGTH", "Invalid Content-Length header")
                 return
+
+        else:
+            # Without Content-Length (chunked/streamed body), buffer up to the limit so an
+            # oversized body is rejected with 413 before the app sees a truncated stream.
+            buffered: list[Message] = []
+            total = 0
+            while True:
+                message = await receive()
+                buffered.append(message)
+                if message["type"] != "http.request":
+                    break
+                total += len(message.get("body", b""))
+                if total > self.max_body_bytes:
+                    await _send_json_error(send, 413, "REQUEST_TOO_LARGE", "Request body exceeds configured size limit")
+                    return
+                if not message.get("more_body", False):
+                    break
+
+            async def replay_receive() -> Message:
+                if buffered:
+                    return buffered.pop(0)
+                return await receive()
+
+            await self.app(scope, replay_receive, send)
+            return
 
         seen = 0
 

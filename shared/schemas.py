@@ -5,7 +5,7 @@ from enum import Enum
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def utcnow() -> datetime:
@@ -387,6 +387,20 @@ class ToolJobRequest(StrictBaseModel):
     command: str = Field(min_length=1, max_length=50000)
     network: bool = False
     limits: ToolLimits = Field(default_factory=ToolLimits)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_limits_from_tool_metadata(cls, data: Any) -> Any:
+        """Omitted limits mean the per-tool metadata limits, not the generic ToolLimits() defaults."""
+        if not isinstance(data, dict) or data.get("limits") is not None:
+            return data
+        try:
+            tool = ToolType(data.get("tool"))
+        except ValueError:
+            return data
+        from shared.tool_metadata import default_tool_metadata
+
+        return {**data, "limits": default_tool_metadata()[tool].limits}
 
 
 class ToolMetadataView(StrictBaseModel):
