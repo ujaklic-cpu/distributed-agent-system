@@ -1,9 +1,10 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 
 COPY shared/ ./shared/
 COPY orchestrator/ ./orchestrator/
+COPY node_agent/ ./node_agent/
 COPY agent_server/ ./agent_server/
 COPY pyproject.toml ./
 
